@@ -52,7 +52,10 @@ async function api(path, body) {
     });
     const data = await res.json().catch(() => ({ ok: false, error: "响应不是 JSON" }));
     if (!res.ok || !data.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
+      const err = new Error(data.error || `HTTP ${res.status}`);
+      err.status = res.status;
+      err.data = data;
+      throw err;
     }
     return data;
   } finally {
@@ -96,6 +99,8 @@ function render(state) {
   $("#pause-kv").textContent = `台账 ${state.counts.ledger} · 待写 ${state.counts.staged} · 上游 ${state.counts.upstream}`;
 
   renderSave(state, active, inFlight);
+  renderIntakes(state.intakes || []);
+  renderLockHold(state.lock_hold);
   renderLedger(state.ledger);
   renderPending(state.pending);
   renderUpstream(state.upstream);
@@ -187,6 +192,41 @@ function renderSave(state, active, inFlight) {
       el("span", { class: "stat-label", text: "说明" }),
       el("span", { class: "stat-value", text: active.error }),
     ]));
+  }
+}
+
+function renderIntakes(rows) {
+  const tbody = $("#intake-table tbody");
+  tbody.innerHTML = "";
+  $("#intake-count").textContent = rows.length;
+  $("#intake-empty").hidden = rows.length > 0;
+  for (const r of rows) {
+    const ok = r.result === "received";
+    tbody.appendChild(el("tr", {}, [
+      el("td", { class: "mono", text: fmtTime(r.at) }),
+      el("td", { text: r.kind === "scan" ? "扫码" : "称重" }),
+      el("td", { class: "mono", text: r.parcel_id }),
+      el("td", { class: `badge ${ok ? "badge-ok" : "badge-bad"}`, text: ok ? "已收" : "退回·请重送" }),
+      el("td", { text: r.waited_ms == null ? "—" : Number(r.waited_ms).toFixed(0) }),
+      el("td", { text: r.lock_timeout_ms == null ? "不限" : Number(r.lock_timeout_ms).toFixed(0) }),
+      el("td", { class: "note", text: r.detail || r.reason || "—" }),
+    ]));
+  }
+}
+
+function renderLockHold(hold) {
+  const live = $("#hold-live");
+  const btn = $("#btn-hold");
+  if (hold && hold.active) {
+    btn.disabled = true;
+    live.className = "live live-wait";
+    live.textContent = hold.started_at
+      ? `占锁中 #${hold.id} · 剩余约 ${hold.remaining_ms ?? "?"} ms`
+      : `占锁中 #${hold.id} · 正在获取写锁…`;
+  } else {
+    btn.disabled = busy;
+    live.className = "live";
+    live.textContent = hold && hold.id ? `上次占锁 #${hold.id} 已释放` : "";
   }
 }
 
@@ -375,38 +415,64 @@ $("#btn-reset").addEventListener("click", async () => {
   catch (e) { alert(e.message); }
 });
 
+$("#btn-hold").addEventListener("click", async () => {
+  try {
+    const data = await api("/api/lock-hold", {
+      hold_ms: parseFloat($("#hold-ms").value || "1500"),
+    });
+    $("#hold-live").className = "live live-wait";
+    $("#hold-live").textContent = `占锁中 #${data.hold_id} · ${data.hold_ms} ms`;
+  } catch (e) { alert(e.message); }
+});
+
+function intakeBody(form) {
+  const body = Object.fromEntries(new FormData(form).entries());
+  if (body.lock_timeout_ms === "" || body.lock_timeout_ms === undefined) {
+    delete body.lock_timeout_ms; // blank = no explicit limit
+  }
+  return body;
+}
+
+function intakeFailure(form, e) {
+  if (e.data && e.data.resend) {
+    formMessage(form, `退回：${e.message}（已等 ${Number(e.data.waited_ms).toFixed(0)} ms）`, false);
+  } else {
+    formMessage(form, e.message, false);
+  }
+}
+
 $("#scan-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const form = ev.target;
-  const fd = new FormData(form);
   try {
-    const data = await api("/api/scan", Object.fromEntries(fd.entries()));
+    const data = await api("/api/scan", intakeBody(form));
     const r = data.record;
+    const wait = `等锁 ${Number(r.waited_ms).toFixed(0)} ms`;
     const state = r.staged
       ? `已受理 #${r.input_id}（暂存，等待入账）`
       : r.paused
         ? `已受理 #${r.input_id}（停写，先暂存）`
         : `已受理 #${r.input_id}${r.booked ? "，已配对入账" : ""}`;
-    formMessage(form, r.duplicate ? `${state}；该包裹已有扫码记录` : state);
+    formMessage(form, `${r.duplicate ? state + "；该包裹已有扫码记录" : state} · ${wait}`);
     form.querySelector('[name="barcode"]').value = "";
-  } catch (e) { formMessage(form, e.message, false); }
+  } catch (e) { intakeFailure(form, e); }
 });
 
 $("#weight-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const form = ev.target;
-  const fd = new FormData(form);
   try {
-    const data = await api("/api/weight", Object.fromEntries(fd.entries()));
+    const data = await api("/api/weight", intakeBody(form));
     const r = data.record;
+    const wait = `等锁 ${Number(r.waited_ms).toFixed(0)} ms`;
     const state = r.staged
       ? `已受理 #${r.input_id}（暂存，等待入账）`
       : r.paused
         ? `已受理 #${r.input_id}（停写，先暂存）`
         : `已受理 #${r.input_id}${r.booked ? "，已配对入账" : ""}`;
-    formMessage(form, r.duplicate ? `${state}；该包裹已有称重记录` : state);
+    formMessage(form, `${r.duplicate ? state + "；该包裹已有称重记录" : state} · ${wait}`);
     form.querySelector('[name="gross_grams"]').value = "";
-  } catch (e) { formMessage(form, e.message, false); }
+  } catch (e) { intakeFailure(form, e); }
 });
 
 /* ---------------- boot ---------------- */

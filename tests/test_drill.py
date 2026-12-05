@@ -211,3 +211,146 @@ def test_seeded_upstream_is_ingested_and_confirmed_by_save(client):
     # 2 of 3 seeded parcels had both halves -> both booked.
     assert state["checkpoint"]["ledger_count"] == 2
     assert state["checkpoint"]["staged_count"] >= 1
+
+
+# ---------------------------------------------------------------------------
+# lock-wait timeout for scan / weight intake
+# ---------------------------------------------------------------------------
+
+
+def test_idle_intake_with_timeout_is_received_and_reports_wait(client):
+    r = client.post("/api/scan", json={
+        "parcel_id": "T1", "barcode": "BC1", "lock_timeout_ms": 2000,
+    })
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["received"] is True
+    rec = body["record"]
+    assert rec["received"] is True
+    assert 0 <= rec["waited_ms"] < 1000
+    assert rec["lock_timeout_ms"] == 2000
+    state = client.get("/api/state").get_json()
+    assert state["intakes"][0]["result"] == "received"
+    assert state["intakes"][0]["parcel_id"] == "T1"
+    assert state["lock_hold"]["active"] is False
+
+
+def test_zero_timeout_idle_is_received(client):
+    # No contention: an immediate (zero-budget) request still gets in.
+    r = client.post("/api/scan", json={
+        "parcel_id": "Z1", "barcode": "BCZ", "lock_timeout_ms": 0,
+    })
+    assert r.status_code == 200
+    assert r.get_json()["received"] is True
+
+
+def test_invalid_timeout_is_a_plain_error(client):
+    r = client.post("/api/scan", json={
+        "parcel_id": "V1", "barcode": "BC", "lock_timeout_ms": "abc",
+    })
+    assert r.status_code == 400
+    assert r.get_json()["resend"] is False
+    r = client.post("/api/scan", json={
+        "parcel_id": "V1", "barcode": "BC", "lock_timeout_ms": -5,
+    })
+    assert r.status_code == 400
+
+
+def test_zero_timeout_rejected_immediately_while_lock_held(client):
+    r = client.post("/api/lock-hold", json={"hold_ms": 1200})
+    assert r.status_code == 202  # returns once the lock is actually held
+    before = time.monotonic()
+    r = client.post("/api/scan", json={
+        "parcel_id": "H1", "barcode": "BC", "lock_timeout_ms": 0,
+    })
+    elapsed_ms = (time.monotonic() - before) * 1000
+    assert r.status_code == 503
+    body = r.get_json()
+    assert body["resend"] is True
+    assert body["reason"] == "sqlite_busy"
+    assert "请重送" in body["error"]
+    assert elapsed_ms < 1000  # rejected on the spot, no waiting
+    # The rejected input changed nothing: no upstream original, no staged
+    # record, no ledger row.
+    state = client.get("/api/state").get_json()
+    assert state["counts"]["upstream"] == 0
+    assert state["counts"]["staged"] == 0
+    assert state["counts"]["ledger"] == 0
+    assert state["intakes"][0]["result"] == "rejected"
+    assert state["intakes"][0]["reason"] == "sqlite_busy"
+    assert state["lock_hold"]["active"] is True
+    time.sleep(1.4)  # let the hold expire before other tests use the db
+
+
+def test_intake_waits_out_the_hold_and_is_received(client):
+    r = client.post("/api/lock-hold", json={"hold_ms": 900})
+    assert r.status_code == 202
+    r = client.post("/api/weight", json={
+        "parcel_id": "W1", "gross_grams": 51.5, "lock_timeout_ms": 8000,
+    })
+    assert r.status_code == 200
+    rec = r.get_json()["record"]
+    # It waited for the holder (well past half the hold) within its budget.
+    assert 400 <= rec["waited_ms"] <= 8000
+    state = client.get("/api/state").get_json()
+    assert any(p["parcel_id"] == "W1" for p in state["pending"])
+    assert state["intakes"][0]["result"] == "received"
+
+
+def test_intake_deadline_expires_before_unlock_then_resend(client):
+    r = client.post("/api/lock-hold", json={"hold_ms": 1500})
+    assert r.status_code == 202
+    r = client.post("/api/scan", json={
+        "parcel_id": "X1", "barcode": "BCX", "lock_timeout_ms": 300,
+    })
+    assert r.status_code == 503
+    body = r.get_json()
+    assert body["resend"] is True
+    assert body["reason"] == "sqlite_busy"
+    # Gave up around its own deadline, long before the holder released.
+    assert 200 <= body["waited_ms"] <= 1400
+    state = client.get("/api/state").get_json()
+    assert state["counts"]["upstream"] == 0
+    assert state["counts"]["staged"] == 0
+    assert state["counts"]["ledger"] == 0
+    # After the holder releases, the resent input is received.
+    time.sleep(1.4)
+    r2 = client.post("/api/scan", json={
+        "parcel_id": "X1", "barcode": "BCX", "lock_timeout_ms": 3000,
+    })
+    assert r2.status_code == 200
+    state = client.get("/api/state").get_json()
+    assert any(p["parcel_id"] == "X1" for p in state["pending"])
+    # Newest first: the resend was received; the earlier rejection is kept.
+    assert state["intakes"][0]["parcel_id"] == "X1"
+    assert state["intakes"][0]["result"] == "received"
+    assert any(i["parcel_id"] == "X1" and i["result"] == "rejected"
+               for i in state["intakes"])
+
+
+def test_checkpoint_confirms_only_received_inputs(client):
+    # A rejected intake leaves no upstream original, so a later checkpoint
+    # confirms exactly the inputs that were actually received.
+    client.post("/api/lock-hold", json={"hold_ms": 1200})
+    r = client.post("/api/scan", json={
+        "parcel_id": "C1", "barcode": "BCC", "lock_timeout_ms": 200,
+    })
+    assert r.status_code == 503
+    time.sleep(1.3)  # hold expires
+    client.post("/api/scan", json={"parcel_id": "C2", "barcode": "BC2"})
+    client.post("/api/save", json={"mode": "pending"})
+    state = wait_for_save(client)
+    assert state["attempt"]["status"] == "succeeded"
+    assert len(state["checkpoint"]["confirmed_input_ids"]) == 1
+    assert state["counts"]["upstream"] == 0
+    assert any(p["parcel_id"] == "C2" for p in state["pending"])
+    assert not any(p["parcel_id"] == "C1" for p in state["pending"])
+
+
+def test_second_hold_request_is_refused_while_active(client):
+    client.post("/api/lock-hold", json={"hold_ms": 800})
+    r = client.post("/api/lock-hold", json={"hold_ms": 800})
+    assert r.status_code == 400
+    time.sleep(1.0)
+    state = client.get("/api/state").get_json()
+    assert state["lock_hold"]["active"] is False

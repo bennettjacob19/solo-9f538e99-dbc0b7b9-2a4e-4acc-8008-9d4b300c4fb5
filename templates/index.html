@@ -12,7 +12,7 @@
       <span class="mark">QC</span>
       <div>
         <h1>出库质检 · 检查点演练</h1>
-        <p class="sub">扫码 / 称重 → 按包裹号配对入账 · 停写 · 保存检查点 · 重启续跑</p>
+        <p class="sub">扫码 / 称重 → 按包裹号配对入账 · 停写 · 保存检查点 · 重启续跑 · 等锁时限与占锁演练</p>
       </div>
     </div>
     <div id="status-pill" class="pill pill-unknown">状态加载中</div>
@@ -75,12 +75,25 @@
           <button id="btn-reset" class="btn btn-ghost" title="清空全部演练数据">清空演练</button>
         </div>
       </div>
+
+      <div class="card">
+        <h3>4 · 占住 SQLite 写锁（独立连接）</h3>
+        <p class="muted">用一条<strong>独立连接</strong> BEGIN IMMEDIATE 短时占住写锁，模拟收件被外部堵住；到期自动释放、不写任何数据。配合提交表单的「等锁时限」观察等锁耗时、到期退回与重送。</p>
+        <div class="row">
+          <label class="field inline">
+            <span>占锁时长（毫秒）</span>
+            <input id="hold-ms" type="number" min="50" max="30000" step="100" value="1500">
+          </label>
+          <button id="btn-hold" class="btn btn-danger">占住写锁</button>
+          <span id="hold-live" class="live"></span>
+        </div>
+      </div>
     </section>
 
     <section class="panel intake">
       <div class="panel-head">
         <h2>提交记录</h2>
-        <div class="hint">两个表单都按包裹号配对；同一包裹只会入账一次。</div>
+        <div class="hint">两个表单都按包裹号配对；同一包裹只会入账一次。等锁时限可空（不限），0 表示遇忙立即退回。</div>
       </div>
       <div class="grid-2">
         <form id="scan-form" class="card form">
@@ -91,6 +104,8 @@
             <input name="barcode" placeholder="BC0001" required></label>
           <label class="field"><span>操作员</span>
             <input name="operator" value="scan-op"></label>
+          <label class="field"><span>等锁时限（毫秒，可空）</span>
+            <input name="lock_timeout_ms" type="number" min="0" max="30000" step="100" placeholder="留空不限 · 0=遇忙即退"></label>
           <button class="btn btn-primary" type="submit">提交扫码</button>
           <output class="form-msg"></output>
         </form>
@@ -102,9 +117,28 @@
             <input name="gross_grams" type="number" min="0.1" step="0.1" placeholder="128.5" required></label>
           <label class="field"><span>操作员</span>
             <input name="operator" value="scale-op"></label>
+          <label class="field"><span>等锁时限（毫秒，可空）</span>
+            <input name="lock_timeout_ms" type="number" min="0" max="30000" step="100" placeholder="留空不限 · 0=遇忙即退"></label>
           <button class="btn btn-primary" type="submit">提交称重</button>
           <output class="form-msg"></output>
         </form>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>收件记录 <span class="count" id="intake-count">0</span></h2>
+        <div class="hint">提交成功才回「已收」；超时退回的输入未写入任何记录，设备应重送。</div>
+      </div>
+      <div class="table-wrap">
+        <table id="intake-table">
+          <thead><tr>
+            <th>时间</th><th>类型</th><th>包裹号</th><th>结果</th>
+            <th>等锁(ms)</th><th>时限(ms)</th><th>说明 / 退回原因</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+        <p class="empty" id="intake-empty">还没有收件记录</p>
       </div>
     </section>
 

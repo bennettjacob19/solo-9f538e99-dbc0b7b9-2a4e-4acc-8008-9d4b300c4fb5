@@ -202,5 +202,6 @@ td.note { white-space: normal; max-width: 420px; color: var(--muted); }
 .audit-event { flex: 0 0 140px; color: var(--accent); font-family: var(--mono); }
 .audit-detail { color: #c4cfd9; overflow-wrap: anywhere; }
 .event-save_succeeded { color: var(--ok); }
-.event-save_failed, .event-save_error { color: var(--bad); }
-.event-startup_recovery { color: var(--warn); }
+.event-save_failed, .event-save_error, .event-intake_rejected { color: var(--bad); }
+.event-startup_recovery, .event-lock_hold { color: var(--warn); }
+.event-intake, .event-ledger_write { color: var(--ok); }

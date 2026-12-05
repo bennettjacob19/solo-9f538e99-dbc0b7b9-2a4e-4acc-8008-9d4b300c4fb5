@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import os
+import time
 
 from flask import Flask, jsonify, render_template, request
 
-from .checkpoint import CheckpointManager, DrillError
+from .checkpoint import CheckpointManager, DrillError, IntakeRejected
 
 DB_PATH_ENV = "QC_DB_PATH"
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -29,9 +30,20 @@ def create_app(db_path: str | None = None) -> Flask:
     def manager_of() -> CheckpointManager:
         return app.extensions["qc"]
 
+    @app.errorhandler(IntakeRejected)
+    def handle_intake_rejected(exc: IntakeRejected):
+        # 503 + resend flag: the device knows this input must be resent.
+        return jsonify({
+            "ok": False,
+            "error": str(exc),
+            "reason": exc.reason,
+            "resend": True,
+            "waited_ms": round(exc.waited_ms, 1),
+        }), 503
+
     @app.errorhandler(DrillError)
     def handle_drill_error(exc: DrillError):
-        return jsonify({"ok": False, "error": str(exc)}), 400
+        return jsonify({"ok": False, "error": str(exc), "resend": False}), 400
 
     @app.get("/")
     def index():
@@ -56,23 +68,35 @@ def create_app(db_path: str | None = None) -> Flask:
 
     @app.post("/api/scan")
     def api_scan():
+        received_mono = time.monotonic()  # the budget starts at receipt
         body = request.get_json(silent=True) or request.form
         result = manager_of().submit_scan(
             parcel_id=body.get("parcel_id", ""),
             barcode=body.get("barcode", ""),
             operator=body.get("operator", "operator"),
+            lock_timeout_ms=body.get("lock_timeout_ms"),
+            received_mono=received_mono,
         )
-        return jsonify({"ok": True, "record": result})
+        return jsonify({"ok": True, "received": True, "record": result})
 
     @app.post("/api/weight")
     def api_weight():
+        received_mono = time.monotonic()  # the budget starts at receipt
         body = request.get_json(silent=True) or request.form
         result = manager_of().submit_weight(
             parcel_id=body.get("parcel_id", ""),
             gross_grams=body.get("gross_grams", ""),
             operator=body.get("operator", "operator"),
+            lock_timeout_ms=body.get("lock_timeout_ms"),
+            received_mono=received_mono,
         )
-        return jsonify({"ok": True, "record": result})
+        return jsonify({"ok": True, "received": True, "record": result})
+
+    @app.post("/api/lock-hold")
+    def api_lock_hold():
+        body = request.get_json(silent=True) or request.form
+        result = manager_of().start_lock_hold(body.get("hold_ms", 1500))
+        return jsonify({"ok": True, **result}), 202
 
     @app.post("/api/pause")
     def api_pause():

@@ -27,9 +27,12 @@ Drill rules implemented here:
 
 from __future__ import annotations
 
+import collections
+import sqlite3
 import threading
 import time
 import traceback
+from contextlib import contextmanager
 from datetime import UTC, datetime
 
 from . import db, txn
@@ -37,6 +40,21 @@ from . import db, txn
 
 class DrillError(Exception):
     """A user-facing drill error."""
+
+
+class IntakeRejected(Exception):
+    """The lock-wait deadline expired before the write transaction opened.
+
+    Nothing was written -- the upstream original, the staged records and
+    the ledger are all untouched -- so the device can resend the very
+    same input.  ``reason`` is a machine-readable cause code.
+    """
+
+    def __init__(self, reason: str, waited_ms: float, detail: str):
+        super().__init__(detail)
+        self.reason = reason
+        self.waited_ms = waited_ms
+        self.resend = True
 
 
 class CheckpointManager:
@@ -54,20 +72,71 @@ class CheckpointManager:
         self._bg: threading.Thread | None = None
         self._progress: dict | None = None
         self._progress_lock = threading.Lock()
+        # Recent intake outcomes (received / rejected) for the drill page.
+        self._intakes: collections.deque = collections.deque(maxlen=40)
+        self._intakes_lock = threading.Lock()
+        # Independent-connection write-lock hold (drill helper).
+        self._hold_mu = threading.Lock()
+        self._hold: dict | None = None
 
     # -- plumbing --------------------------------------------------------
 
     def _conn(self):
         return db.connect(self.db_path)
 
-    def _enter_writes(self):
-        """Wait for any in-flight save commit, then take the write lock."""
+    @staticmethod
+    def _remaining_ms(deadline: float | None) -> float | None:
+        if deadline is None:
+            return None
+        return max(0.0, (deadline - time.monotonic()) * 1000.0)
+
+    def _enter_writes(self, deadline: float | None = None,
+                      received_mono: float | None = None) -> float | None:
+        """Wait out the save commit window, then take the write lock.
+
+        The gate wait, the in-process queue and (via the returned budget)
+        the SQLite busy wait all share the same ``deadline``.  Returns the
+        remaining budget in milliseconds (``None`` when unbounded) and
+        raises :class:`IntakeRejected` when the deadline expires first.
+        The caller must release ``self.lock``.
+        """
         while True:
             with self._gate:
                 if not self._save_in_progress:
                     break
-            time.sleep(0.01)
-        return self.lock
+            remaining = self._remaining_ms(deadline)
+            if remaining is not None and remaining <= 0:
+                raise self._rejected("save_commit_window", received_mono,
+                                     "保存检查点正在提交写事务")
+            time.sleep(0.01 if remaining is None
+                       else min(0.01, remaining / 1000.0))
+        remaining = self._remaining_ms(deadline)
+        if remaining is None:
+            self.lock.acquire()
+        elif not self.lock.acquire(timeout=remaining / 1000.0):
+            raise self._rejected("queue_timeout", received_mono,
+                                 "进程内写入排队")
+        return self._remaining_ms(deadline)
+
+    @contextmanager
+    def _write_path(self, deadline: float | None = None,
+                    received_mono: float | None = None):
+        remaining_ms = self._enter_writes(deadline, received_mono)
+        try:
+            yield remaining_ms
+        finally:
+            self.lock.release()
+
+    @staticmethod
+    def _rejected(reason: str, received_mono: float | None,
+                  cause: str) -> IntakeRejected:
+        waited_ms = (0.0 if received_mono is None
+                     else (time.monotonic() - received_mono) * 1000.0)
+        return IntakeRejected(
+            reason, waited_ms,
+            f"{cause}，等了 {waited_ms:.0f} ms 仍未拿到写事务；"
+            f"该笔未写入任何记录，请重送",
+        )
 
     def _set_progress(self, **kw) -> None:
         with self._progress_lock:
@@ -137,17 +206,34 @@ class CheckpointManager:
 
     # -- intake ----------------------------------------------------------
 
-    def submit_scan(self, parcel_id: str, barcode: str, operator: str = "operator") -> dict:
+    @staticmethod
+    def _clamp_timeout(lock_timeout_ms) -> float | None:
+        """Optional per-request lock-wait budget in milliseconds."""
+        if lock_timeout_ms is None or lock_timeout_ms == "":
+            return None
+        try:
+            ms = float(lock_timeout_ms)
+        except (TypeError, ValueError):
+            raise DrillError("等锁时限必须是数字（毫秒）")
+        if ms < 0:
+            raise DrillError("等锁时限不能为负")
+        return min(ms, 30000.0)
+
+    def submit_scan(self, parcel_id: str, barcode: str, operator: str = "operator",
+                    lock_timeout_ms=None, received_mono: float | None = None) -> dict:
         parcel_id = (parcel_id or "").strip()
         barcode = (barcode or "").strip()
         operator = (operator or "").strip() or "operator"
         if not parcel_id or not barcode:
             raise DrillError("包裹号和条码都不能为空")
         return self._intake("scan", parcel_id,
-                            {"barcode": barcode, "operator": operator})
+                            {"barcode": barcode, "operator": operator},
+                            lock_timeout_ms=lock_timeout_ms,
+                            received_mono=received_mono)
 
     def submit_weight(self, parcel_id: str, gross_grams: float,
-                      operator: str = "operator") -> dict:
+                      operator: str = "operator", lock_timeout_ms=None,
+                      received_mono: float | None = None) -> dict:
         parcel_id = (parcel_id or "").strip()
         operator = (operator or "").strip() or "operator"
         if not parcel_id:
@@ -159,66 +245,261 @@ class CheckpointManager:
         if grams <= 0:
             raise DrillError("称重必须大于 0")
         return self._intake("weight", parcel_id,
-                            {"gross_grams": grams, "operator": operator})
+                            {"gross_grams": grams, "operator": operator},
+                            lock_timeout_ms=lock_timeout_ms,
+                            received_mono=received_mono)
 
-    def _intake(self, kind: str, parcel_id: str, payload: dict) -> dict:
-        with self._enter_writes():
-            conn = self._conn()
+    def _intake(self, kind: str, parcel_id: str, payload: dict, *,
+                lock_timeout_ms=None, received_mono: float | None = None) -> dict:
+        # The clock starts when the service received the request; the save
+        # commit window, the in-process queue and the SQLite busy wait all
+        # draw from this one budget.
+        received_mono = time.monotonic() if received_mono is None else received_mono
+        timeout_ms = self._clamp_timeout(lock_timeout_ms)
+        deadline = (None if timeout_ms is None
+                    else received_mono + timeout_ms / 1000.0)
+        try:
+            with self._write_path(deadline, received_mono) as remaining_ms:
+                busy_ms = (10000 if remaining_ms is None
+                           else max(0, int(remaining_ms)))
+                conn = db.connect(self.db_path, busy_timeout_ms=busy_ms)
+                try:
+                    # One input = one transaction: only a committed input is
+                    # answered "received", and a rejected/failed one leaves
+                    # upstream originals, staged records and ledger untouched.
+                    conn.execute("BEGIN IMMEDIATE")
+                    waited_ms = (time.monotonic() - received_mono) * 1000.0
+                    now = db.now_iso()
+                    input_id = db.add_upstream_input(
+                        conn, kind, parcel_id, payload, received_at=now
+                    )
+                    paused = db.is_paused(conn)
+                    if kind == "scan":
+                        created = txn.record_scan(conn, parcel_id, payload["barcode"],
+                                                  payload["operator"])
+                    else:
+                        created = txn.record_weight(conn, parcel_id,
+                                                    payload["gross_grams"],
+                                                    payload["operator"])
+                    conn.execute(
+                        f"UPDATE {kind}s SET input_id = ? "
+                        "WHERE parcel_id = ? AND input_id IS NULL",
+                        (input_id, parcel_id),
+                    )
+                    wait_note = (
+                        f"; lock wait {waited_ms:.0f} ms"
+                        + (f" of {timeout_ms:.0f} ms budget"
+                           if timeout_ms is not None else "")
+                    )
+                    if paused:
+                        db.add_audit(
+                            conn, "intake_staged",
+                            f"{kind} parcel={parcel_id} "
+                            f"{'staged' if created else 'duplicate (already staged)'}"
+                            f" while paused (upstream input #{input_id}{wait_note})",
+                        )
+                    elif self._save_active:
+                        db.add_audit(
+                            conn, "intake_staged",
+                            f"{kind} parcel={parcel_id} "
+                            f"{'staged' if created else 'duplicate'}"
+                            f" while a save was in progress "
+                            f"(upstream input #{input_id}{wait_note})",
+                        )
+                    else:
+                        db.add_audit(
+                            conn, "intake",
+                            f"{kind} parcel={parcel_id}"
+                            f"{'' if created else ' (duplicate)'}"
+                            f" (upstream input #{input_id}{wait_note})",
+                        )
+                        written = txn.pair_and_write(conn, [parcel_id])
+                        if written:
+                            db.add_audit(conn, "ledger_write",
+                                         f"parcel={parcel_id} paired and booked")
+                    conn.commit()
+                    result = {
+                        "kind": kind,
+                        "parcel_id": parcel_id,
+                        "input_id": input_id,
+                        "paused": paused,
+                        "staged": paused or self._save_active,
+                        "duplicate": not created,
+                        "booked": db.ledger_count(conn),
+                        "received": True,
+                        "waited_ms": round(waited_ms, 1),
+                        "lock_timeout_ms": timeout_ms,
+                    }
+                    self._record_intake(
+                        kind, parcel_id, "received", waited_ms, timeout_ms,
+                        input_id=input_id,
+                        detail=f"已收 input #{input_id}"
+                               f"{'（重复）' if not created else ''}",
+                    )
+                    return result
+                except sqlite3.OperationalError as exc:
+                    conn.rollback()
+                    if db.is_busy_error(exc):
+                        rej = self._rejected(
+                            "sqlite_busy", received_mono,
+                            "SQLite 写锁被其他连接占用")
+                        self._intake_rejected(kind, parcel_id, rej, timeout_ms)
+                        raise rej
+                    raise
+                except Exception:
+                    conn.rollback()
+                    raise
+                finally:
+                    conn.close()
+        except IntakeRejected as rej:
+            if rej.reason != "sqlite_busy":
+                self._intake_rejected(kind, parcel_id, rej, timeout_ms)
+            raise
+
+    def _intake_rejected(self, kind: str, parcel_id: str, rej: IntakeRejected,
+                         timeout_ms: float | None) -> None:
+        """Record a rejection; the input itself wrote nothing to the domain."""
+        self._record_intake(
+            kind, parcel_id, "rejected", rej.waited_ms, timeout_ms,
+            reason=rej.reason, detail=str(rej),
+        )
+        detail = (f"{kind} parcel={parcel_id} rejected after "
+                  f"{rej.waited_ms:.0f} ms (reason={rej.reason}); "
+                  f"domain untouched, device should resend")
+        # Best-effort persistent audit: the write lock is usually still
+        # taken at this moment, so retry briefly in the background and
+        # never let telemetry block or fail the rejection reply.
+        threading.Thread(
+            target=self._audit_when_possible, args=("intake_rejected", detail),
+            daemon=True,
+        ).start()
+
+    def _audit_when_possible(self, event: str, detail: str) -> None:
+        """Write an audit row once the write lock frees up (best effort)."""
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
             try:
-                now = db.now_iso()
-                input_id = db.add_upstream_input(
-                    conn, kind, parcel_id, payload, received_at=now
-                )
-                paused = db.is_paused(conn)
-                if kind == "scan":
-                    created = txn.record_scan(conn, parcel_id, payload["barcode"],
-                                              payload["operator"])
-                else:
-                    created = txn.record_weight(conn, parcel_id,
-                                                payload["gross_grams"],
-                                                payload["operator"])
-                conn.execute(
-                    f"UPDATE {kind}s SET input_id = ? "
-                    "WHERE parcel_id = ? AND input_id IS NULL",
-                    (input_id, parcel_id),
-                )
-                if paused:
-                    db.add_audit(
-                        conn, "intake_staged",
-                        f"{kind} parcel={parcel_id} "
-                        f"{'staged' if created else 'duplicate (already staged)'}"
-                        f" while paused (upstream input #{input_id})",
-                    )
-                elif self._save_active:
-                    db.add_audit(
-                        conn, "intake_staged",
-                        f"{kind} parcel={parcel_id} "
-                        f"{'staged' if created else 'duplicate'}"
-                        f" while a save was in progress (upstream input #{input_id})",
-                    )
-                else:
-                    db.add_audit(
-                        conn, "intake",
-                        f"{kind} parcel={parcel_id}"
-                        f"{'' if created else ' (duplicate)'}"
-                        f" (upstream input #{input_id})",
-                    )
-                    written = txn.pair_and_write(conn, [parcel_id])
-                    if written:
-                        db.add_audit(conn, "ledger_write",
-                                     f"parcel={parcel_id} paired and booked")
-                conn.commit()
-                return {
-                    "kind": kind,
-                    "parcel_id": parcel_id,
-                    "input_id": input_id,
-                    "paused": paused,
-                    "staged": paused or self._save_active,
-                    "duplicate": not created,
-                    "booked": db.ledger_count(conn),
-                }
+                conn = db.connect(self.db_path, busy_timeout_ms=250)
+                try:
+                    db.add_audit(conn, event, detail)
+                finally:
+                    conn.close()
+                return
+            except Exception:  # noqa: BLE001 - telemetry must never raise
+                time.sleep(0.3)
+
+    def _record_intake(self, kind: str, parcel_id: str, result: str,
+                       waited_ms: float, timeout_ms: float | None, *,
+                       input_id: int | None = None, reason: str | None = None,
+                       detail: str = "") -> None:
+        with self._intakes_lock:
+            self._intakes.appendleft({
+                "at": db.now_iso(),
+                "kind": kind,
+                "parcel_id": parcel_id,
+                "result": result,
+                "waited_ms": round(waited_ms, 1),
+                "lock_timeout_ms": timeout_ms,
+                "input_id": input_id,
+                "reason": reason,
+                "detail": detail,
+            })
+
+    def recent_intakes(self, limit: int = 20) -> list[dict]:
+        with self._intakes_lock:
+            return [dict(e) for e in list(self._intakes)[:limit]]
+
+    # -- independent-connection write-lock hold (drill helper) -----------
+
+    def start_lock_hold(self, hold_ms) -> dict:
+        """Hold the SQLite write lock from an independent connection.
+
+        Simulates intake being blocked outside this process: while held,
+        scan/weight requests wait on their own lock budget and are either
+        received after the release or rejected with a resend hint.
+        """
+        try:
+            ms = float(hold_ms)
+        except (TypeError, ValueError):
+            raise DrillError("占锁时长必须是数字（毫秒）")
+        ms = max(50.0, min(ms, 30000.0))
+        with self._hold_mu:
+            if self._hold and self._hold.get("active"):
+                raise DrillError("已有占锁请求进行中")
+            hold_id = (self._hold or {}).get("id", 0) + 1
+            locked = threading.Event()
+            self._hold = {
+                "id": hold_id, "active": True, "hold_ms": ms,
+                "started_at": None, "until_mono": None, "_event": locked,
+            }
+        thread = threading.Thread(
+            target=self._run_lock_hold, args=(hold_id, ms, locked), daemon=True
+        )
+        thread.start()
+        if not locked.wait(timeout=6.0):
+            raise DrillError("占锁连接未能在 6 秒内拿到写锁")
+        with self._hold_mu:
+            engaged = bool(self._hold and self._hold.get("started_at"))
+        if not engaged:
+            raise DrillError("占锁连接未能拿到写锁（当前写锁被占用）")
+        return {"hold_id": hold_id, "hold_ms": ms}
+
+    def _run_lock_hold(self, hold_id: int, hold_ms: float,
+                       locked: threading.Event) -> None:
+        # Independent connection: it never touches the in-process lock, so
+        # intake only contends with it at the SQLite level.
+        conn = db.connect(self.db_path, busy_timeout_ms=5000)
+        engaged = False
+        try:
+            db.add_audit(conn, "lock_hold",
+                         f"hold #{hold_id} independent connection holding the "
+                         f"SQLite write lock for {hold_ms:.0f} ms")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                engaged = True
             finally:
-                conn.close()
+                locked.set()
+            until = time.monotonic() + hold_ms / 1000.0
+            with self._hold_mu:
+                if self._hold and self._hold["id"] == hold_id:
+                    self._hold.update(started_at=db.now_iso(), until_mono=until)
+            time.sleep(max(0.0, until - time.monotonic()))
+            conn.rollback()  # nothing was written; the lock simply releases
+        except Exception:  # noqa: BLE001 - drill helper must not die loudly
+            traceback.print_exc()
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001, S110 - nothing more to do
+                pass
+        finally:
+            conn.close()
+            try:
+                c2 = db.connect(self.db_path, busy_timeout_ms=2000)
+                try:
+                    db.add_audit(
+                        c2, "lock_hold",
+                        f"hold #{hold_id} write lock released"
+                        if engaged else
+                        f"hold #{hold_id} failed to acquire the write lock",
+                    )
+                finally:
+                    c2.close()
+            except Exception:  # noqa: BLE001, S110 - best effort
+                pass
+            with self._hold_mu:
+                if self._hold and self._hold["id"] == hold_id:
+                    self._hold["active"] = False
+
+    def lock_hold_state(self) -> dict:
+        with self._hold_mu:
+            hold = dict(self._hold) if self._hold else None
+        if not hold:
+            return {"active": False}
+        hold.pop("_event", None)
+        until = hold.pop("until_mono", None)
+        if hold.get("active") and until:
+            hold["remaining_ms"] = max(0, round((until - time.monotonic()) * 1000))
+        return hold
 
     # -- pause / resume --------------------------------------------------
 
@@ -450,7 +731,7 @@ class CheckpointManager:
                 traceback.print_exc()
 
     def _flush_if_live(self) -> None:
-        with self._enter_writes():
+        with self._write_path():
             conn = self._conn()
             try:
                 if db.is_paused(conn):
@@ -472,7 +753,7 @@ class CheckpointManager:
         """Ingest confirmed upstream rows that were not received internally."""
         ingested = 0
         for input_id in confirmed_ids:
-            with self._enter_writes():
+            with self._write_path():
                 conn = self._conn()
                 try:
                     row = db.upstream_row(conn, input_id)
@@ -607,6 +888,8 @@ class CheckpointManager:
                 "active_save": self.active_save(),
                 "save_elapsed_ms": self.save_elapsed_ms(),
                 "save_in_flight": self.save_in_flight(),
+                "intakes": self.recent_intakes(),
+                "lock_hold": self.lock_hold_state(),
             }
         finally:
             conn.close()

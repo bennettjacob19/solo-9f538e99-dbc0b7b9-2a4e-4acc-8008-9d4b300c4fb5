@@ -111,15 +111,23 @@ def now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds")
 
 
-def connect(db_path: str) -> sqlite3.Connection:
+def connect(db_path: str, busy_timeout_ms: int = 10000) -> sqlite3.Connection:
     directory = os.path.dirname(os.path.abspath(db_path))
     os.makedirs(directory, exist_ok=True)
     conn = sqlite3.connect(db_path, timeout=15)
     conn.row_factory = sqlite3.Row
     # Autocommit; callers open explicit transactions.
     conn.isolation_level = None
-    conn.execute("PRAGMA busy_timeout = 10000")
+    conn.execute(f"PRAGMA busy_timeout = {max(0, int(busy_timeout_ms))}")
     return conn
+
+
+def is_busy_error(exc: BaseException) -> bool:
+    """True when the error is SQLite reporting a locked database."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return (code & 0xFF) == sqlite3.SQLITE_BUSY
+    return "locked" in str(exc).lower()
 
 
 @contextmanager
